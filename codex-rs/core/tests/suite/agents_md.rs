@@ -32,6 +32,7 @@ use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
+use pretty_assertions::assert_ne;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -1119,6 +1120,20 @@ async fn run_subagent_global_instruction_case(fork_context: bool) -> Result<()> 
     })
     .await
     .map_err(|_| anyhow!("timed out waiting for the subagent request"))?;
+
+    if fork_context {
+        assert_eq!(
+            child_request.body_json()["prompt_cache_key"],
+            spawn_request.body_json()["prompt_cache_key"],
+            "forked subagent should inherit the parent's prompt cache key"
+        );
+    } else {
+        assert_ne!(
+            child_request.body_json()["prompt_cache_key"],
+            spawn_request.body_json()["prompt_cache_key"],
+            "fresh subagent should retain its own prompt cache key"
+        );
+    }
 
     // Assert parent and child report and render the parent's creation-time snapshot exactly once.
     let expected_fragment = expected_provider_only_instruction_fragment(OLD_GLOBAL_INSTRUCTIONS);

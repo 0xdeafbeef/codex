@@ -112,6 +112,7 @@ pub(crate) async fn run_codex_thread_interactive(
         session_source: SessionSource::SubAgent(subagent_source.clone()),
         forked_from_thread_id,
         parent_thread_id: Some(parent_session.thread_id),
+        prompt_cache_key_override: None,
         thread_source: Some(ThreadSource::Subagent),
         originator: parent_ctx.originator.clone(),
         agent_control: parent_session.services.agent_control.clone(),

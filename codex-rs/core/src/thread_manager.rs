@@ -1584,6 +1584,16 @@ impl ThreadManagerState {
                 forked_from_thread_id,
             )
             .await;
+        let prompt_cache_key_override = if matches!(&initial_history, InitialHistory::Forked(_))
+            && let Some(parent_thread_id) = parent_thread_id
+        {
+            self.get_thread(parent_thread_id)
+                .await
+                .ok()
+                .map(|parent_thread| parent_thread.codex.session.prompt_cache_key())
+        } else {
+            None
+        };
         let CodexSpawnOk {
             codex, thread_id, ..
         } = Box::pin(Codex::spawn(CodexSpawnArgs {
@@ -1604,6 +1614,7 @@ impl ThreadManagerState {
             session_source,
             forked_from_thread_id,
             parent_thread_id,
+            prompt_cache_key_override,
             thread_source,
             originator,
             agent_control,

@@ -1063,15 +1063,16 @@ async fn spawned_multi_agent_v2_child_inherits_parent_developer_context() -> Res
     let spawn_args = serde_json::to_string(&json!({
         "message": CHILD_PROMPT,
         "task_name": "worker",
+        "fork_turns": "all",
     }))?;
-    mount_sse_once_match(
+    let parent_request_log = mount_sse_once_match(
         &server,
         |req: &wiremock::Request| body_contains(req, TURN_1_PROMPT),
         sse(vec![
             ev_response_created("resp-turn1-1"),
             ev_function_call_with_namespace(
                 SPAWN_CALL_ID,
-                MULTI_AGENT_V1_NAMESPACE,
+                MULTI_AGENT_V2_NAMESPACE,
                 "spawn_agent",
                 &spawn_args,
             ),
@@ -1122,6 +1123,12 @@ async fn spawned_multi_agent_v2_child_inherits_parent_developer_context() -> Res
     let child_request = child_requests
         .last()
         .expect("child request log should capture at least one request");
+    let parent_request = parent_request_log.single_request();
+    assert_eq!(
+        child_request.body_json()["prompt_cache_key"],
+        parent_request.body_json()["prompt_cache_key"],
+        "forked Multi-Agent V2 child should inherit the parent's prompt cache key"
+    );
     assert!(child_request.body_contains_text("Parent developer instructions."));
     assert!(child_request.body_contains_text(CHILD_PROMPT));
 

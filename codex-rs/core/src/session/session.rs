@@ -102,6 +102,8 @@ pub(crate) struct SessionConfiguration {
     pub(super) forked_from_thread_id: Option<ThreadId>,
     /// Immediate control/spawn parent for this thread, when it has one.
     pub(super) parent_thread_id: Option<ThreadId>,
+    /// Cache-routing key inherited with forked parent history.
+    pub(super) prompt_cache_key_override: Option<String>,
     /// Optional analytics source classification for this thread.
     pub(super) thread_source: Option<ThreadSource>,
     /// Effective originator used for this thread's Responses requests and analytics events.
@@ -468,6 +470,10 @@ impl Session {
     /// Returns the identity shared by the root thread and all descendant threads.
     pub(crate) fn session_id(&self) -> SessionId {
         self.services.agent_control.session_id()
+    }
+
+    pub(crate) fn prompt_cache_key(&self) -> String {
+        self.services.model_client.prompt_cache_key()
     }
 
     pub(crate) async fn originator(&self) -> String {
@@ -1129,10 +1135,15 @@ impl Session {
                     config.http_client_factory(),
                 )
                 .with_prompt_cache_key_override(
-                    crate::guardian::prompt_cache_key_override_for_review_session(
-                        &session_configuration.session_source,
-                        session_configuration.parent_thread_id,
-                    ),
+                    session_configuration
+                        .prompt_cache_key_override
+                        .clone()
+                        .or_else(|| {
+                            crate::guardian::prompt_cache_key_override_for_review_session(
+                                &session_configuration.session_source,
+                                session_configuration.parent_thread_id,
+                            )
+                        }),
                 ),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(Arc::clone(
                     &code_mode_session_provider,
