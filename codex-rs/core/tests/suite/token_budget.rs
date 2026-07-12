@@ -3,6 +3,7 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_core::config::TokenBudgetConfig;
 use codex_features::Feature;
+use codex_login::CodexAuth;
 use codex_model_provider_info::built_in_model_providers;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::items::TurnItem;
@@ -11,16 +12,11 @@ use codex_protocol::protocol::CONTEXT_WINDOW_GUIDANCE_CLOSE_TAG;
 use codex_protocol::protocol::CONTEXT_WINDOW_GUIDANCE_OPEN_TAG;
 use codex_protocol::protocol::CONTEXT_WINDOW_OPEN_TAG;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::HookEventName;
-use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::Op;
 use core_test_support::PathBufExt;
 use core_test_support::assert_regex_match;
-use core_test_support::context_snapshot;
-use core_test_support::context_snapshot::ContextSnapshotOptions;
-use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
@@ -35,14 +31,11 @@ use core_test_support::skip_if_no_network;
 use core_test_support::stdio_server_bin;
 use core_test_support::test_codex::local;
 use core_test_support::test_codex::test_codex;
-use core_test_support::wait_for_event;
-use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_mcp_server;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 
 const CONFIGURED_CONTEXT_WINDOW: i64 = 128_000;
@@ -107,36 +100,23 @@ fn ev_completed_with_usage(id: &str, input_tokens: i64, output_tokens: i64) -> V
     })
 }
 
-fn python_hook_command(script_path: &Path) -> String {
-    format!("python3 \"{}\"", script_path.display())
-}
-
-fn write_token_budget_compact_hooks(home: &Path) {
-    let script_path = home.join("token_budget_compact_hook.py");
-    std::fs::write(
-        &script_path,
-        "import json\nimport sys\njson.load(sys.stdin)\n",
-    )
-    .expect("write compact hook script");
-    let hooks = json!({
-        "hooks": {
-            "PreCompact": [{
-                "matcher": "manual",
-                "hooks": [{
-                    "type": "command",
-                    "command": python_hook_command(&script_path),
-                }]
+fn remote_compacted_history() -> Vec<codex_protocol::models::ResponseItem> {
+    vec![
+        codex_protocol::models::ResponseItem::Message {
+            id: None,
+            role: "assistant".to_string(),
+            content: vec![codex_protocol::models::ContentItem::OutputText {
+                text: "REMOTE_COMPACT_SUMMARY".to_string(),
             }],
-            "PostCompact": [{
-                "matcher": "manual",
-                "hooks": [{
-                    "type": "command",
-                    "command": python_hook_command(&script_path),
-                }]
-            }]
-        }
-    });
-    std::fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hooks.json");
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        },
+        codex_protocol::models::ResponseItem::Compaction {
+            id: None,
+            encrypted_content: "ENCRYPTED_COMPACTION_SUMMARY".to_string(),
+            internal_chat_message_metadata_passthrough: None,
+        },
+    ]
 }
 
 async fn assert_context_compaction_item_lifecycle(codex: &std::sync::Arc<codex_core::CodexThread>) {
@@ -555,8 +535,6 @@ async fn get_context_remaining_uses_body_after_prefix_window() -> Result<()> {
         .with_config(|config| {
             config.model_context_window = Some(10_000);
             config.model_auto_compact_token_limit = Some(7_000);
-            config.model_auto_compact_token_limit_scope =
-                AutoCompactTokenLimitScope::BodyAfterPrefix;
             config
                 .features
                 .enable(Feature::TokenBudget)
@@ -663,16 +641,19 @@ async fn token_budget_context_uses_new_window_after_compaction() -> Result<()> {
         ],
     )
     .await;
-    let compact = mount_compact_json_once(&server, json!({ "output": [] })).await;
+    let compact =
+        mount_compact_json_once(&server, json!({ "output": remote_compacted_history() })).await;
 
     let mut model_provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
     model_provider.base_url = Some(format!("{}/v1", server.uri()));
     model_provider.supports_websockets = false;
 
     let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             config.model_provider = model_provider;
             config.model_context_window = Some(CONFIGURED_CONTEXT_WINDOW);
+            let _ = config.features.disable(Feature::RemoteCompactionV2);
             config
                 .features
                 .enable(Feature::TokenBudget)
@@ -688,10 +669,7 @@ async fn token_budget_context_uses_new_window_after_compaction() -> Result<()> {
 
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
-    assert!(
-        compact.requests().is_empty(),
-        "token budget compaction should not call server-side compaction"
-    );
+    assert_eq!(compact.requests().len(), 1);
 
     let thread_id = test.session_configured.thread_id;
     let initial_token_budget = token_budget_contexts(&requests[0]);
@@ -725,55 +703,6 @@ async fn token_budget_context_uses_new_window_after_compaction() -> Result<()> {
         requests[1].body_contains_text("after compact"),
         "follow-up should still include the new turn input"
     );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn token_budget_compaction_runs_compact_hooks() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-    let test = test_codex()
-        .with_pre_build_hook(write_token_budget_compact_hooks)
-        .with_config(|config| {
-            config.model_context_window = Some(CONFIGURED_CONTEXT_WINDOW);
-            config
-                .features
-                .enable(Feature::TokenBudget)
-                .expect("test config should allow token budget");
-            trust_discovered_hooks(config);
-        })
-        .build(&server)
-        .await?;
-
-    test.codex.submit(Op::Compact).await?;
-
-    let pre_compact = wait_for_event_match(&test.codex, |event| match event {
-        EventMsg::HookCompleted(completed)
-            if completed.run.event_name == HookEventName::PreCompact =>
-        {
-            Some(completed.clone())
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(pre_compact.run.status, HookRunStatus::Completed);
-
-    let post_compact = wait_for_event_match(&test.codex, |event| match event {
-        EventMsg::HookCompleted(completed)
-            if completed.run.event_name == HookEventName::PostCompact =>
-        {
-            Some(completed.clone())
-        }
-        _ => None,
-    })
-    .await;
-    assert_eq!(post_compact.run.status, HookRunStatus::Completed);
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
 
     Ok(())
 }
@@ -859,11 +788,12 @@ async fn token_budget_mid_turn_auto_compaction_resets_before_active_follow_up() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn new_context_tool_starts_new_window_before_follow_up() -> Result<()> {
+async fn checkpoint_stage_starts_new_window_with_handoff_before_follow_up() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
-    let call_id = "new-window-call";
+    let primer_call_id = "primer-call";
+    let call_id = "checkpoint-call";
     let continue_call_id = "continue-call";
     let continue_args = json!({
         "plan": [
@@ -871,23 +801,38 @@ async fn new_context_tool_starts_new_window_before_follow_up() -> Result<()> {
         ],
     })
     .to_string();
+    let checkpoint_args = json!({
+        "completed_stage": "Repository research",
+        "handoff": "Objective: finish the implementation.\nCompleted: repository research.\nVerification: source paths inspected.\nOpen risks: none.",
+        "next_stage": "Implement and test the accepted design"
+    })
+    .to_string();
     let responses = mount_sse_sequence(
         &server,
         vec![
             sse(vec![
                 ev_response_created("resp-1"),
-                ev_function_call(call_id, "new_context", "{}"),
-                ev_completed("resp-1"),
+                ev_function_call(primer_call_id, "update_plan", &continue_args),
+                ev_completed_with_usage(
+                    "resp-1", /*input_tokens*/ 100, /*output_tokens*/ 65_000,
+                ),
             ]),
             sse(vec![
                 ev_response_created("resp-2"),
-                ev_function_call(continue_call_id, "update_plan", &continue_args),
-                ev_completed("resp-2"),
+                ev_function_call(call_id, "checkpoint_stage", &checkpoint_args),
+                ev_completed_with_usage(
+                    "resp-2", /*input_tokens*/ 65_100, /*output_tokens*/ 100,
+                ),
             ]),
             sse(vec![
                 ev_response_created("resp-3"),
-                ev_assistant_message("msg-3", "done"),
+                ev_function_call(continue_call_id, "update_plan", &continue_args),
                 ev_completed("resp-3"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-4"),
+                ev_assistant_message("msg-4", "done"),
+                ev_completed("resp-4"),
             ]),
         ],
     )
@@ -903,15 +848,22 @@ async fn new_context_tool_starts_new_window_before_follow_up() -> Result<()> {
         .build(&server)
         .await?;
 
-    test.submit_turn("request new context window").await?;
+    test.submit_turn("research, checkpoint, then implement")
+        .await?;
 
     let requests = responses.requests();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert!(
-        tool_names(&requests[0])
+        !tool_names(&requests[0])
             .iter()
-            .any(|name| name == "new_context"),
-        "new_context should be exposed when token budget is enabled"
+            .any(|name| name == "checkpoint_stage"),
+        "checkpoint_stage should be hidden before the reclaim threshold"
+    );
+    assert!(
+        tool_names(&requests[1])
+            .iter()
+            .any(|name| name == "checkpoint_stage"),
+        "checkpoint_stage should be exposed after the reclaim threshold"
     );
     let thread_id = test.session_configured.thread_id;
     let initial_token_budget = token_budget_contexts(&requests[0]);
@@ -929,25 +881,18 @@ async fn new_context_tool_starts_new_window_before_follow_up() -> Result<()> {
     );
     assert_ne!(new_window_id, initial_window_id);
     assert!(
-        !requests[2].body_contains_text("request new context window"),
-        "new_context should drop the prior window history before continuing the turn"
+        !requests[2].body_contains_text("research, checkpoint, then implement"),
+        "checkpoint_stage should drop the prior window history before continuing the turn"
     );
     assert_eq!(
-        requests[2].function_call_output_text(continue_call_id),
+        requests[3].function_call_output_text(continue_call_id),
         Some("Plan updated".to_string())
     );
-    let snapshot = context_snapshot::format_labeled_requests_snapshot(
-        "New context window tool installs fresh full context before the next follow-up request.",
-        &[("Final Follow-Up Request", &requests[2])],
-        &ContextSnapshotOptions::default(),
-    );
-    let snapshot = snapshot
-        .replace(&thread_id.to_string(), "<THREAD_ID>")
-        .replace(&new_first_window_id, "<FIRST_WINDOW_ID>")
-        .replace(&new_window_id, "<WINDOW_ID>");
-    insta::assert_snapshot!(
-        "token_budget_new_context_window_tool_full_context",
-        snapshot
+    assert!(
+        requests[2].body_contains_text("Repository research")
+            && requests[2].body_contains_text("finish the implementation")
+            && requests[2].body_contains_text("Implement and test the accepted design"),
+        "the structured stage checkpoint should be injected into the new window"
     );
 
     Ok(())

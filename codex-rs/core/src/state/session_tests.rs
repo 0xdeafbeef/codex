@@ -76,7 +76,32 @@ async fn replace_history_clears_auto_compact_window_prefill() {
         state.auto_compact_window_snapshot(),
         AutoCompactWindowSnapshot {
             prefill_input_tokens: None,
+            stage_checkpoint_claimed: false,
         }
+    );
+}
+
+#[tokio::test]
+async fn stale_stage_checkpoint_is_cancelled_before_another_turn() {
+    let session_configuration = make_session_configuration_for_tests().await;
+    let mut state = SessionState::new(session_configuration);
+    let checkpoint = ResponseItem::Message {
+        id: None,
+        role: "user".to_string(),
+        content: Vec::new(),
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+
+    assert!(state.queue_stage_checkpoint("turn-1".to_string(), checkpoint));
+    state.cancel_stage_checkpoint_from_other_turn("turn-2");
+
+    assert_eq!(state.take_stage_checkpoint(), None);
+    assert!(!state.take_new_context_window_request());
+    assert!(
+        !state
+            .auto_compact_window_snapshot()
+            .stage_checkpoint_claimed
     );
 }
 

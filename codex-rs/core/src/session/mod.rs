@@ -1464,10 +1464,11 @@ impl Session {
             );
             state.set_previous_turn_settings(previous_turn_settings.clone());
         }
-        let prefix_tokens = if matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
-            AutoCompactTokenLimitScope::BodyAfterPrefix
-        ) {
+        let prefix_tokens = if turn_context.config.features.enabled(Feature::TokenBudget)
+            || matches!(
+                turn_context.config.model_auto_compact_token_limit_scope,
+                AutoCompactTokenLimitScope::BodyAfterPrefix
+            ) {
             let history = self.clone_history().await;
             let base_instructions = self.get_base_instructions().await;
             history.estimate_token_count_with_base_instructions(&base_instructions)
@@ -1486,10 +1487,12 @@ impl Session {
         turn_context: &TurnContext,
         tokens: i64,
     ) {
-        if !matches!(
-            turn_context.config.model_auto_compact_token_limit_scope,
-            AutoCompactTokenLimitScope::BodyAfterPrefix
-        ) {
+        if !turn_context.config.features.enabled(Feature::TokenBudget)
+            && !matches!(
+                turn_context.config.model_auto_compact_token_limit_scope,
+                AutoCompactTokenLimitScope::BodyAfterPrefix
+            )
+        {
             return;
         }
 
@@ -2883,6 +2886,10 @@ impl Session {
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
     ) -> Arc<StepContext> {
+        self.state
+            .lock()
+            .await
+            .cancel_stage_checkpoint_from_other_turn(&turn_context.sub_id);
         let deferred_executor_enabled = turn_context
             .config
             .features
@@ -2910,12 +2917,34 @@ impl Session {
                 &selected_capability_roots,
             )
             .await;
+        const STAGE_CHECKPOINT_MIN_RECLAIMABLE_TOKENS: i64 = 64_000;
+        let stage_checkpoint_available =
+            if turn_context.config.features.enabled(Feature::TokenBudget) {
+                let active_context_tokens = self.get_total_token_usage().await;
+                let window = self.auto_compact_window_snapshot().await;
+                let enough_reclaimable_context =
+                    window.prefill_input_tokens.is_some_and(|prefill| {
+                        active_context_tokens.saturating_sub(prefill)
+                            >= STAGE_CHECKPOINT_MIN_RECLAIMABLE_TOKENS
+                    });
+                enough_reclaimable_context
+                    && !window.stage_checkpoint_claimed
+                    && !self
+                        .services
+                        .agent_control
+                        .has_active_thread_spawn_descendants(self.thread_id)
+                        .await
+                        .unwrap_or(true)
+            } else {
+                false
+            };
         Arc::new(StepContext::new(
             turn_context,
             environments,
             selected_capability_roots,
             mcp,
             loaded_agents_md,
+            stage_checkpoint_available,
         ))
     }
 
@@ -3518,9 +3547,17 @@ impl Session {
         state.advance_auto_compact_window()
     }
 
-    pub(crate) async fn request_new_context_window(&self) {
+    pub(crate) async fn queue_stage_checkpoint(
+        &self,
+        turn_id: String,
+        checkpoint: ResponseItem,
+    ) -> bool {
         let mut state = self.state.lock().await;
-        state.request_new_context_window();
+        state.queue_stage_checkpoint(turn_id, checkpoint)
+    }
+
+    pub(crate) async fn cancel_stage_checkpoint(&self) {
+        self.state.lock().await.cancel_stage_checkpoint();
     }
 
     pub(crate) async fn take_new_context_window_request(&self) -> bool {
@@ -3538,9 +3575,12 @@ impl Session {
             state.start_new_context_window()
         };
         let (window_number, window_ids) = window;
-        let context_items = self
+        let mut context_items = self
             .build_initial_context_with_world_state(turn_context, world_state.as_ref())
             .await;
+        if let Some(checkpoint) = self.state.lock().await.take_stage_checkpoint() {
+            context_items.push(checkpoint);
+        }
         let turn_context_item = turn_context.to_turn_context_item();
         self.replace_compacted_history(
             turn_context,
@@ -3688,10 +3728,12 @@ impl Session {
                 let mut state = self.state.lock().await;
                 state
                     .update_token_info_from_usage(token_usage, turn_context.model_context_window());
-                if matches!(
-                    turn_context.config.model_auto_compact_token_limit_scope,
-                    AutoCompactTokenLimitScope::BodyAfterPrefix
-                ) {
+                if turn_context.config.features.enabled(Feature::TokenBudget)
+                    || matches!(
+                        turn_context.config.model_auto_compact_token_limit_scope,
+                        AutoCompactTokenLimitScope::BodyAfterPrefix
+                    )
+                {
                     state.ensure_auto_compact_window_server_prefill_from_usage(token_usage);
                 }
                 state.token_info()

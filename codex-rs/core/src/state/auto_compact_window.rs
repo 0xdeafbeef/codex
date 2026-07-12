@@ -22,6 +22,7 @@ impl AutoCompactWindowIds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AutoCompactWindowSnapshot {
     pub(crate) prefill_input_tokens: Option<i64>,
+    pub(crate) stage_checkpoint_claimed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub(super) struct AutoCompactWindow {
     /// resume/recompute baselines when available.
     prefill_input_tokens: Option<AutoCompactWindowPrefill>,
     token_budget_reminder_delivered: bool,
+    stage_checkpoint_claimed: bool,
 }
 
 impl AutoCompactWindow {
@@ -52,6 +54,7 @@ impl AutoCompactWindow {
             new_context_window_requested: false,
             prefill_input_tokens: None,
             token_budget_reminder_delivered: false,
+            stage_checkpoint_claimed: false,
         }
     }
 
@@ -78,11 +81,21 @@ impl AutoCompactWindow {
         self.ids.window_id = Uuid::now_v7();
         self.new_context_window_requested = false;
         self.token_budget_reminder_delivered = false;
+        self.stage_checkpoint_claimed = false;
         (self.window_number, self.ids)
     }
 
     pub(super) fn claim_token_budget_reminder(&mut self) -> bool {
         !std::mem::replace(&mut self.token_budget_reminder_delivered, true)
+    }
+
+    pub(super) fn claim_stage_checkpoint(&mut self) -> bool {
+        !std::mem::replace(&mut self.stage_checkpoint_claimed, true)
+    }
+
+    pub(super) fn cancel_stage_checkpoint(&mut self) {
+        self.stage_checkpoint_claimed = false;
+        self.new_context_window_requested = false;
     }
 
     pub(super) fn request_new_context_window(&mut self) {
@@ -130,6 +143,7 @@ impl AutoCompactWindow {
         };
         AutoCompactWindowSnapshot {
             prefill_input_tokens,
+            stage_checkpoint_claimed: self.stage_checkpoint_claimed,
         }
     }
 }
@@ -169,6 +183,8 @@ mod tests {
         assert_eq!(window.ids().window_id, restored_window_id);
         assert!(window.claim_token_budget_reminder());
         assert!(!window.claim_token_budget_reminder());
+        assert!(window.claim_stage_checkpoint());
+        assert!(!window.claim_stage_checkpoint());
         window.request_new_context_window();
         assert!(window.take_new_context_window_request());
         assert!(!window.take_new_context_window_request());
@@ -183,11 +199,13 @@ mod tests {
         assert_ne!(ids.window_id, restored_window_id);
         assert!(!window.take_new_context_window_request());
         assert!(window.claim_token_budget_reminder());
+        assert!(window.claim_stage_checkpoint());
 
         assert_eq!(
             window.snapshot(),
             AutoCompactWindowSnapshot {
                 prefill_input_tokens: None,
+                stage_checkpoint_claimed: true,
             }
         );
 
@@ -196,6 +214,7 @@ mod tests {
             window.snapshot(),
             AutoCompactWindowSnapshot {
                 prefill_input_tokens: Some(150),
+                stage_checkpoint_claimed: true,
             }
         );
 
@@ -208,6 +227,7 @@ mod tests {
             window.snapshot(),
             AutoCompactWindowSnapshot {
                 prefill_input_tokens: Some(120),
+                stage_checkpoint_claimed: true,
             }
         );
 
@@ -221,6 +241,7 @@ mod tests {
             window.snapshot(),
             AutoCompactWindowSnapshot {
                 prefill_input_tokens: Some(120),
+                stage_checkpoint_claimed: true,
             }
         );
     }

@@ -358,6 +358,7 @@ pub(crate) async fn run_turn(
                     )
                     .await
                     {
+                        sess.cancel_stage_checkpoint().await;
                         if matches!(err, CodexErr::TurnAborted) {
                             return Err(err);
                         }

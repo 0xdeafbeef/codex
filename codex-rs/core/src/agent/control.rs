@@ -310,6 +310,18 @@ impl AgentControl {
         Ok(thread_ids)
     }
 
+    pub(crate) async fn has_active_thread_spawn_descendants(
+        &self,
+        agent_id: ThreadId,
+    ) -> CodexResult<bool> {
+        for thread_id in self.live_thread_spawn_descendants(agent_id).await? {
+            if !is_final(&self.get_status(thread_id).await) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn get_agent_config_snapshot(
         &self,
         agent_id: ThreadId,

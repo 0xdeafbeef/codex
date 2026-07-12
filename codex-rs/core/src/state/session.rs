@@ -43,6 +43,12 @@ pub(crate) struct SessionState {
     pub(crate) pending_session_start_sources: VecDeque<codex_hooks::SessionStartSource>,
     granted_permissions_by_environment_id: HashMap<String, AdditionalPermissionProfile>,
     next_turn_is_first: bool,
+    pending_stage_checkpoint: Option<PendingStageCheckpoint>,
+}
+
+struct PendingStageCheckpoint {
+    turn_id: String,
+    item: ResponseItem,
 }
 
 impl SessionState {
@@ -75,6 +81,7 @@ impl SessionState {
             pending_session_start_sources: VecDeque::new(),
             granted_permissions_by_environment_id: HashMap::new(),
             next_turn_is_first: true,
+            pending_stage_checkpoint: None,
         }
     }
 
@@ -163,6 +170,43 @@ impl SessionState {
         self.auto_compact_window.claim_token_budget_reminder()
     }
 
+    pub(crate) fn queue_stage_checkpoint(
+        &mut self,
+        turn_id: String,
+        checkpoint: ResponseItem,
+    ) -> bool {
+        if !self.auto_compact_window.claim_stage_checkpoint() {
+            return false;
+        }
+        self.pending_stage_checkpoint = Some(PendingStageCheckpoint {
+            turn_id,
+            item: checkpoint,
+        });
+        self.auto_compact_window.request_new_context_window();
+        true
+    }
+
+    pub(crate) fn take_stage_checkpoint(&mut self) -> Option<ResponseItem> {
+        self.pending_stage_checkpoint
+            .take()
+            .map(|checkpoint| checkpoint.item)
+    }
+
+    pub(crate) fn cancel_stage_checkpoint(&mut self) {
+        self.pending_stage_checkpoint = None;
+        self.auto_compact_window.cancel_stage_checkpoint();
+    }
+
+    pub(crate) fn cancel_stage_checkpoint_from_other_turn(&mut self, turn_id: &str) {
+        if self
+            .pending_stage_checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.turn_id != turn_id)
+        {
+            self.cancel_stage_checkpoint();
+        }
+    }
+
     pub(crate) fn auto_compact_window_number(&self) -> u64 {
         self.auto_compact_window.window_number()
     }
@@ -181,10 +225,6 @@ impl SessionState {
 
     pub(crate) fn advance_auto_compact_window(&mut self) -> (u64, AutoCompactWindowIds) {
         self.auto_compact_window.advance()
-    }
-
-    pub(crate) fn request_new_context_window(&mut self) {
-        self.auto_compact_window.request_new_context_window();
     }
 
     pub(crate) fn take_new_context_window_request(&mut self) -> bool {

@@ -672,6 +672,7 @@ async fn environment_tools_follow_the_step_context() {
         Vec::new(),
         crate::session::McpRuntimeSnapshot::new_uninitialized_for_test(&turn.config),
         /*loaded_agents_md*/ None,
+        /*stage_checkpoint_available*/ false,
     ));
 
     let plan = ToolPlanProbe::from_router(ToolRouter::from_context(

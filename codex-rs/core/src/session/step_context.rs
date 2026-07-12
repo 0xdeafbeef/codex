@@ -21,6 +21,7 @@ pub(crate) struct StepContext {
     mcp_tool_snapshot: OnceCell<Vec<ToolInfo>>,
     /// The canonical AGENTS.md value observed with this environment snapshot.
     pub(crate) loaded_agents_md: Option<Arc<LoadedAgentsMd>>,
+    pub(crate) stage_checkpoint_available: bool,
 }
 
 impl StepContext {
@@ -30,6 +31,7 @@ impl StepContext {
         selected_capability_roots: Vec<ResolvedSelectedCapabilityRoot>,
         mcp: Arc<McpRuntimeSnapshot>,
         loaded_agents_md: Option<Arc<LoadedAgentsMd>>,
+        stage_checkpoint_available: bool,
     ) -> Self {
         Self {
             turn,
@@ -38,6 +40,7 @@ impl StepContext {
             mcp,
             mcp_tool_snapshot: OnceCell::new(),
             loaded_agents_md,
+            stage_checkpoint_available,
         }
     }
 

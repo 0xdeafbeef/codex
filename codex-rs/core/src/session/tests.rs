@@ -202,6 +202,7 @@ impl StepContext {
             Vec::new(),
             crate::session::McpRuntimeSnapshot::new_uninitialized_for_test(&turn.config),
             /*loaded_agents_md*/ None,
+            /*stage_checkpoint_available*/ false,
         ))
     }
 }
